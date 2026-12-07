@@ -308,11 +308,14 @@ end
 --- @param filepath string
 --- @param content string
 --- @param is_windows? boolean Optional override for testing
---- @return { shadow_path: string, exists_on_disk: boolean, filter_script?: string, filter_pattern?: string }
+--- @return { shadow_path: string, exists_on_disk: boolean, filter_script?: string, filter_pattern?: string }?
+--- @return string? err
 function M.prepare_shadow_live_preview(cache, filepath, content, is_windows)
   local shadow_path = cache:shadow_path(filepath)
-  local ok, err = util.write_file(shadow_path, content)
-  assert(ok, "Failed to write shadow file: " .. tostring(err))
+  local ok, err = util.write_file(shadow_path, content, 384) -- 0600
+  if not ok then
+    return nil, "Failed to write shadow file: " .. tostring(err)
+  end
 
   local norm_target = util.normalize_path(filepath)
   local norm_shadow = util.normalize_path(shadow_path)
@@ -322,7 +325,7 @@ function M.prepare_shadow_live_preview(cache, filepath, content, is_windows)
     return {
       shadow_path = norm_shadow,
       exists_on_disk = false,
-    }
+    }, nil
   end
 
   local basename = vim.fn.fnamemodify(norm_target, ":t")
@@ -350,10 +353,14 @@ function M.prepare_shadow_live_preview(cache, filepath, content, is_windows)
       "end",
       "",
     }, "\n")
-    local wok, werr = util.write_file(filter_script, script_body)
-    assert(wok, "Failed to write Windows filter script: " .. tostring(werr))
+    local wok, werr = util.write_file(filter_script, script_body, 384)
+    if not wok then
+      return nil, "Failed to write Windows filter script: " .. tostring(werr)
+    end
     local nvim_bin = util.normalize_path(vim.v.progpath or "nvim")
-    filter_cmd = string.format("%s --headless --clean -u NONE -l %s", nvim_bin, filter_script)
+    local q_nvim = '"' .. nvim_bin:gsub('"', '\\"') .. '"'
+    local q_script = '"' .. filter_script:gsub('"', '\\"') .. '"'
+    filter_cmd = string.format("%s --headless --clean -u NONE -l %s", q_nvim, q_script)
   else
     filter_script = util.normalize_path(vim.fs.joinpath(cache.paths.shadow_dir, "filter_" .. hash .. ".sh"))
     local script_body = table.concat({
@@ -367,10 +374,12 @@ function M.prepare_shadow_live_preview(cache, filepath, content, is_windows)
       "fi",
       "",
     }, "\n")
-    local wok, werr = util.write_file(filter_script, script_body, 493) -- 0755
-    assert(wok, "Failed to write POSIX filter script: " .. tostring(werr))
-    pcall(vim.uv.fs_chmod, filter_script, 493)
-    filter_cmd = filter_script
+    local wok, werr = util.write_file(filter_script, script_body, 448) -- 0700
+    if not wok then
+      return nil, "Failed to write POSIX filter script: " .. tostring(werr)
+    end
+    pcall(vim.uv.fs_chmod, filter_script, 448)
+    filter_cmd = filter_script:find("%s") and ('"' .. filter_script:gsub('"', '\\"') .. '"') or filter_script
   end
 
   local escaped_cmd = filter_cmd:gsub('"', '\\"')
@@ -381,7 +390,7 @@ function M.prepare_shadow_live_preview(cache, filepath, content, is_windows)
     exists_on_disk = true,
     filter_script = filter_script,
     filter_pattern = filter_pattern,
-  }
+  }, nil
 end
 
 --- Render a Doxyfile content string with @INCLUDE, sorted keys, += support, quoting, and trailing newline

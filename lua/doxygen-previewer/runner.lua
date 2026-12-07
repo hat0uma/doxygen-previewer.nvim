@@ -28,7 +28,9 @@ local AUGROUP_NAME = "doxygen-previewer"
 --- @field build_mode? string
 --- @field tier1_state string
 --- @field active_slot? string
+--- @field serve_key? string
 --- @field serve_dir? string
+--- @field base_serve_url? string
 --- @field doxyfile? string
 --- @field diagnostics_count integer
 
@@ -42,7 +44,10 @@ local ctx = {
   user_doxyfile_path = nil, --- @type string?
   cache = nil, --- @type DoxygenPreviewerCache?
   tag_index = nil, --- @type DoxygenTagIndex?
+  serve_key = nil, --- @type string?
   serve_dir = nil, --- @type string?
+  base_serve_key = nil, --- @type string?
+  base_serve_url = nil, --- @type string?
   is_opened = false,
   debounce_timer = nil, --- @type uv_timer_t?
   active_proc = nil, --- @type vim.SystemObj?
@@ -89,11 +94,46 @@ local function clear_autocmds()
   pcall(vim.api.nvim_del_augroup_by_name, AUGROUP_NAME)
 end
 
+--- Check whether a file path is inside the active project root (`ctx.cwd`)
+--- @param filepath string
+--- @param root string?
+--- @return boolean
+local function is_in_project(filepath, root)
+  if not filepath or filepath == "" or not root or root == "" then
+    return false
+  end
+  local norm_file = util.normalize_path(filepath)
+  local norm_root = util.normalize_path(root):gsub("/+$", "")
+  if util.is_windows() then
+    norm_file = norm_file:lower()
+    norm_root = norm_root:lower()
+  end
+  if norm_file == norm_root then
+    return true
+  end
+  return norm_file:sub(1, #norm_root + 1) == (norm_root .. "/")
+end
+
+--- Extract same-origin path (e.g. "/static/2") from a prelive URL for TAGFILES
+--- @param url? string
+--- @return string?
+local function extract_base_tag_url(url)
+  if type(url) ~= "string" or url == "" then
+    return nil
+  end
+  local rel = url:match("(/static/%d+)")
+  if rel then
+    return rel
+  end
+  return url:gsub("/+$", "")
+end
+
 local start_tier2_build
 local trigger_build
+local start_tier1_build
 
 --- Launch Tier 2 (fast single-file + pair-file) build
---- @param req { bufnr: integer, force?: boolean, opts?: DoxygenPreviewerOptions }
+--- @param req { bufnr?: integer, force?: boolean, opts?: DoxygenPreviewerOptions }
 start_tier2_build = function(req)
   if ctx.state == M.STATE.STOPPING or not ctx.cache or not ctx.opts then
     return
@@ -114,16 +154,39 @@ start_tier2_build = function(req)
   end
 
   local filepath = vim.api.nvim_buf_get_name(bufnr)
-  local content = util.get_buffer_content(bufnr)
   local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
-  local content_hash = util.sha256(content)
-  local has_tag = ctx.tier1_state == "ready" and util.is_file(ctx.cache.paths.project_tag)
-  local extra_key = util.normalize_path(filepath) .. "|" .. (has_tag and "tag" or "notag")
+  local has_tag = ctx.tier1_state == "ready"
+    and ctx.base_serve_url ~= nil
+    and util.is_file(ctx.cache.paths.project_tag)
+  local extra_key = util.normalize_path(filepath)
+    .. "|"
+    .. (has_tag and ("tag:" .. ctx.base_serve_url) or "notag")
 
-  if not req.force and ctx.is_opened and ctx.cache:is_unchanged(bufnr, changedtick, content_hash, extra_key) then
-    log.debug("Buffer unchanged (changedtick=%d), skipping doxygen build.", changedtick)
-    ctx.state = M.STATE.IDLE
-    return
+  local content = nil
+  local content_hash = nil
+  local function get_content_hash()
+    if not content_hash then
+      content = util.get_buffer_content(bufnr)
+      content_hash = util.sha256(content)
+    end
+    return content_hash
+  end
+
+  if not req.force and ctx.is_opened then
+    local unchanged, computed = ctx.cache:is_unchanged(bufnr, changedtick, get_content_hash, extra_key)
+    if unchanged then
+      log.debug("Buffer unchanged (changedtick=%d), skipping doxygen build.", changedtick)
+      ctx.state = M.STATE.IDLE
+      return
+    end
+    content_hash = computed or content_hash
+  end
+
+  if not content then
+    content = util.get_buffer_content(bufnr)
+  end
+  if not content_hash then
+    content_hash = util.sha256(content)
   end
 
   local ok_dirs, dir_err = ctx.cache:ensure_dirs()
@@ -137,8 +200,22 @@ start_tier2_build = function(req)
   local next_slot = ctx.cache:next_slot(ctx.is_opened and supports_set_root)
   local output_dir = ctx.cache:overlay_dir(next_slot)
 
-  -- Prepare unsaved live preview shadow file & filter script
-  local live = doxygen.prepare_shadow_live_preview(ctx.cache, filepath, content)
+  -- Clean target inactive slot before generating so stale HTML does not linger
+  local cok, cerr = ctx.cache:clean_slot(next_slot)
+  if not cok then
+    log.error("Failed to clean overlay slot %s: %s", next_slot, tostring(cerr))
+    ctx.state = M.STATE.IDLE
+    return
+  end
+
+  -- Prepare unsaved live preview shadow file & filter script (no assert crash)
+  local live, serr = doxygen.prepare_shadow_live_preview(ctx.cache, filepath, content)
+  if not live then
+    log.error("%s", tostring(serr))
+    ctx.state = M.STATE.IDLE
+    return
+  end
+
   local shadow_map = {
     [live.shadow_path] = util.normalize_path(filepath),
   }
@@ -157,11 +234,11 @@ start_tier2_build = function(req)
     fast_opts.FILTER_PATTERNS = { raw = live.filter_pattern }
   end
 
-  if has_tag then
+  if has_tag and ctx.base_serve_url then
     local fok, ferr =
       doxygen.create_filtered_tagfile(ctx.cache.paths.project_tag, ctx.cache.paths.filtered_tag, input_files)
     if fok then
-      fast_opts["TAGFILES+="] = string.format("%s=../base/html", util.normalize_path(ctx.cache.paths.filtered_tag))
+      fast_opts["TAGFILES+="] = string.format("%s=%s", util.normalize_path(ctx.cache.paths.filtered_tag), ctx.base_serve_url)
     else
       log.warn("Failed to create filtered tagfile: %s", tostring(ferr))
     end
@@ -239,15 +316,15 @@ start_tier2_build = function(req)
         return
       end
 
-      local prev_serve_dir = ctx.serve_dir
-      local html_dir = ctx.cache:commit_slot(next_slot)
-      ctx.cache:mark_built(bufnr, changedtick, content_hash, extra_key)
-
+      local html_dir = ctx.cache:html_dir(next_slot)
       local html_name = doxygen.resolve_html_name(bufnr, ctx.tag_index)
       local html_path = vim.fs.joinpath(html_dir, html_name)
 
       if not ctx.is_opened then
+        ctx.cache:commit_slot(next_slot)
+        ctx.cache:mark_built(bufnr, changedtick, content_hash, extra_key, next_slot)
         ctx.is_opened = true
+        ctx.serve_key = html_dir
         ctx.serve_dir = html_dir
         local prelive_opts = opts.prelive or {}
         prelive.go(html_dir, html_path, {
@@ -261,11 +338,20 @@ start_tier2_build = function(req)
         })
         sync.set_current(html_name)
       else
-        if supports_set_root and prev_serve_dir and prev_serve_dir ~= html_dir then
-          prelive.set_root(prev_serve_dir, html_dir, html_path)
-          ctx.serve_dir = html_dir
+        if supports_set_root and ctx.serve_key and ctx.serve_dir ~= html_dir then
+          local swapped = prelive.set_root(ctx.serve_key, html_dir, { reload = true })
+          if swapped then
+            ctx.cache:commit_slot(next_slot)
+            ctx.cache:mark_built(bufnr, changedtick, content_hash, extra_key, next_slot)
+            ctx.serve_dir = html_dir
+          else
+            log.warn("prelive.set_root failed; falling back to reload on %s", tostring(ctx.serve_key))
+            prelive.reload(ctx.serve_key)
+          end
         else
-          prelive.reload(ctx.serve_dir or html_dir)
+          ctx.cache:commit_slot(next_slot)
+          ctx.cache:mark_built(bufnr, changedtick, content_hash, extra_key, next_slot)
+          prelive.reload(ctx.serve_key or html_dir)
         end
       end
 
@@ -342,9 +428,35 @@ local function schedule_debounced_build(bufnr)
   end)
 end
 
+--- Register Tier 1 base_html directory in prelive (without opening a browser tab)
+local function ensure_base_served()
+  if not ctx.cache then
+    return
+  end
+  local base_html = ctx.cache.paths.base_html
+  if ctx.base_serve_key == base_html and ctx.base_serve_url then
+    return
+  end
+  local url = prelive.go(base_html, nil, {
+    watch = false,
+    open = false,
+    security = {
+      allow_same_origin_frame = true,
+      allow_svg_object = true,
+    },
+  })
+  if url then
+    ctx.base_serve_key = base_html
+    ctx.base_serve_url = extract_base_tag_url(url)
+  end
+end
+
 --- Start Tier 1 (background full-project + GENERATE_TAGFILE) build for hybrid mode
-local function start_tier1_build()
+start_tier1_build = function()
   if not ctx.cache or not ctx.opts or ctx.opts.build_mode ~= "hybrid" then
+    return
+  end
+  if ctx.tier1_state == "running" then
     return
   end
 
@@ -398,14 +510,15 @@ local function start_tier1_build()
 
       ctx.tier1_state = "ready"
       ctx.tag_index = doxygen.parse_tagfile(ctx.cache.paths.project_tag)
-      log.debug("Tier 1 doxygen completed; tagfile loaded.")
+      ensure_base_served()
+      log.debug("Tier 1 doxygen completed; tagfile loaded (base_url=%s).", tostring(ctx.base_serve_url))
 
       emit_user_event("DoxygenGenerateCompleted", {
         tier = 1,
         bufnr = ctx.bufnr,
       })
 
-      -- Re-generate Tier 2 with TAGFILES now available
+      -- Re-generate Tier 2 with TAGFILES pointing to prelive base_serve_url
       if ctx.cache and ctx.bufnr and vim.api.nvim_buf_is_valid(ctx.bufnr) then
         ctx.cache:invalidate()
         trigger_build({ bufnr = ctx.bufnr, force = true })
@@ -420,10 +533,7 @@ local function setup_autocmds(opts)
   local group = vim.api.nvim_create_augroup(AUGROUP_NAME, { clear = true })
 
   local function is_tracked_buf(bufnr)
-    if ctx.bufnr == bufnr then
-      return true
-    end
-    return false
+    return ctx.bufnr == bufnr
   end
 
   if opts.update_on_save then
@@ -432,6 +542,9 @@ local function setup_autocmds(opts)
       callback = function(args)
         if is_tracked_buf(args.buf) then
           trigger_build({ bufnr = args.buf, force = false })
+          if opts.build_mode == "hybrid" and ctx.tier1_state ~= "running" then
+            start_tier1_build()
+          end
         end
       end,
     })
@@ -460,10 +573,14 @@ local function setup_autocmds(opts)
         if not valid then
           return
         end
+        local filepath = vim.api.nvim_buf_get_name(bufnr)
+        if not is_in_project(filepath, ctx.cwd) then
+          return
+        end
         ctx.bufnr = bufnr
-        if opts.sync_cursor and ctx.serve_dir then
+        if opts.sync_cursor and ctx.serve_key then
           sync.sync_buffer({
-            serve_dir = ctx.serve_dir,
+            serve_key = ctx.serve_key,
             bufnr = bufnr,
             tag_index = ctx.tag_index,
           })
@@ -477,9 +594,9 @@ local function setup_autocmds(opts)
     vim.api.nvim_create_autocmd("CursorHold", {
       group = group,
       callback = function(args)
-        if is_tracked_buf(args.buf) and ctx.serve_dir then
+        if is_tracked_buf(args.buf) and ctx.serve_key then
           sync.sync_cursor({
-            serve_dir = ctx.serve_dir,
+            serve_key = ctx.serve_key,
             bufnr = args.buf,
             tag_index = ctx.tag_index,
           })
@@ -526,7 +643,7 @@ function M.open(opts)
   end
 
   -- Clean up any existing session before starting a new one
-  if ctx.session_id > 0 and (ctx.cache ~= nil or ctx.active_proc ~= nil or ctx.tier1_proc ~= nil) then
+  if ctx.session_id > 0 and (ctx.cache ~= nil or ctx.active_proc ~= nil or ctx.tier1_proc ~= nil or ctx.serve_key ~= nil) then
     M.stop()
   end
 
@@ -538,10 +655,11 @@ function M.open(opts)
     preview_cwd = vim.fn.getcwd()
   end
 
-  local project_key = user_doxyfile_path or preview_cwd
-  local cache = cache_mod.new(opts.tempdir, project_key)
-
   ctx.session_id = ctx.session_id + 1
+  local session_tag = string.format("pid-%d-s%d", vim.fn.getpid(), ctx.session_id)
+  local project_key = user_doxyfile_path or preview_cwd
+  local cache = cache_mod.new(opts.tempdir, project_key, session_tag)
+
   ctx.state = M.STATE.IDLE
   ctx.opts = opts
   ctx.bufnr = bufnr
@@ -549,7 +667,10 @@ function M.open(opts)
   ctx.user_doxyfile_path = user_doxyfile_path
   ctx.cache = cache
   ctx.tag_index = nil
+  ctx.serve_key = nil
   ctx.serve_dir = nil
+  ctx.base_serve_key = nil
+  ctx.base_serve_url = nil
   ctx.is_opened = false
   ctx.pending_req = nil
   ctx.tier1_state = "idle"
@@ -595,6 +716,22 @@ function M.stop()
   kill_proc(ctx.active_proc)
   kill_proc(ctx.tier1_proc)
 
+  -- Close only the directories registered by this plugin in prelive
+  if type(prelive.close) == "function" then
+    if ctx.serve_key then
+      pcall(prelive.close, ctx.serve_key)
+    end
+    if ctx.base_serve_key then
+      pcall(prelive.close, ctx.base_serve_key)
+    end
+  end
+
+  -- Clean up session cache & shadow files
+  local old_cache = ctx.cache
+  if old_cache then
+    old_cache:cleanup_session()
+  end
+
   ctx.active_proc = nil
   ctx.tier1_proc = nil
   ctx.pending_req = nil
@@ -603,7 +740,10 @@ function M.stop()
   ctx.user_doxyfile_path = nil
   ctx.cache = nil
   ctx.tag_index = nil
+  ctx.serve_key = nil
   ctx.serve_dir = nil
+  ctx.base_serve_key = nil
+  ctx.base_serve_url = nil
   ctx.is_opened = false
   ctx.tier1_state = "idle"
   ctx.opts = nil
@@ -626,7 +766,9 @@ function M.status()
     build_mode = ctx.opts and ctx.opts.build_mode or nil,
     tier1_state = ctx.tier1_state,
     active_slot = ctx.cache and ctx.cache.active_slot or nil,
+    serve_key = ctx.serve_key,
     serve_dir = ctx.serve_dir,
+    base_serve_url = ctx.base_serve_url,
     doxyfile = ctx.last_doxyfile,
     diagnostics_count = #diagnostics.get_items(),
   }

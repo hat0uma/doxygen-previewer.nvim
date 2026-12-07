@@ -4,7 +4,7 @@ local prelive = require("prelive")
 local M = {}
 
 local last_sent = {
-  html = nil,
+  path = nil,
   anchor = nil,
 }
 
@@ -52,44 +52,48 @@ function M.get_cursor_symbol(bufnr)
 end
 
 --- Broadcast navigation or anchor update to prelive if supported
---- @param serve_dir string
+--- @param serve_key string
 --- @param html_file string?
 --- @param anchor string?
 --- @return boolean sent
-function M.broadcast(serve_dir, html_file, anchor)
+function M.broadcast(serve_key, html_file, anchor)
   if type(prelive.broadcast) ~= "function" then
     return false
   end
-  if not serve_dir or serve_dir == "" or not html_file or html_file == "" then
+  if not serve_key or serve_key == "" or not html_file or html_file == "" then
     return false
   end
 
-  if last_sent.html == html_file and last_sent.anchor == anchor then
+  if last_sent.path == html_file and last_sent.anchor == anchor then
     return false
   end
 
   local event
   local payload
-  if last_sent.html == html_file and anchor and anchor ~= "" then
+  if last_sent.path == html_file and anchor and anchor ~= "" then
     event = "anchor"
-    payload = { anchor = anchor, file = html_file }
+    payload = { anchor = anchor }
   else
     event = "navigate"
-    payload = { file = html_file, anchor = anchor }
+    payload = { path = html_file, anchor = anchor }
   end
 
-  last_sent.html = html_file
-  last_sent.anchor = anchor
+  local ok = prelive.broadcast(serve_key, event, payload)
+  if ok == false then
+    return false
+  end
 
-  prelive.broadcast(serve_dir, event, payload)
+  last_sent.path = html_file
+  last_sent.anchor = anchor
   return true
 end
 
 --- Synchronize preview with cursor symbol (CursorHold)
---- @param ctx { serve_dir?: string, bufnr: integer, tag_index?: DoxygenTagIndex }
+--- @param ctx { serve_key?: string, serve_dir?: string, bufnr: integer, tag_index?: DoxygenTagIndex }
 --- @return boolean
 function M.sync_cursor(ctx)
-  if not ctx or not ctx.serve_dir or not ctx.bufnr or not vim.api.nvim_buf_is_valid(ctx.bufnr) then
+  local key = ctx and (ctx.serve_key or ctx.serve_dir) or nil
+  if not key or not ctx.bufnr or not vim.api.nvim_buf_is_valid(ctx.bufnr) then
     return false
   end
   local filepath = vim.api.nvim_buf_get_name(ctx.bufnr)
@@ -98,14 +102,15 @@ function M.sync_cursor(ctx)
   if not html_file then
     html_file = doxygen.resolve_html_name(ctx.bufnr, ctx.tag_index)
   end
-  return M.broadcast(ctx.serve_dir, html_file, anchor)
+  return M.broadcast(key, html_file, anchor)
 end
 
 --- Synchronize preview with active buffer (BufEnter)
---- @param ctx { serve_dir?: string, bufnr: integer, tag_index?: DoxygenTagIndex }
+--- @param ctx { serve_key?: string, serve_dir?: string, bufnr: integer, tag_index?: DoxygenTagIndex }
 --- @return boolean
 function M.sync_buffer(ctx)
-  if not ctx or not ctx.serve_dir or not ctx.bufnr or not vim.api.nvim_buf_is_valid(ctx.bufnr) then
+  local key = ctx and (ctx.serve_key or ctx.serve_dir) or nil
+  if not key or not ctx.bufnr or not vim.api.nvim_buf_is_valid(ctx.bufnr) then
     return false
   end
   local filepath = vim.api.nvim_buf_get_name(ctx.bufnr)
@@ -113,19 +118,19 @@ function M.sync_buffer(ctx)
   if not html_file then
     html_file = doxygen.resolve_html_name(ctx.bufnr, ctx.tag_index)
   end
-  return M.broadcast(ctx.serve_dir, html_file, anchor)
+  return M.broadcast(key, html_file, anchor)
 end
 
 --- Record currently displayed html page (e.g. after prelive.go)
 --- @param html_file string?
 function M.set_current(html_file)
-  last_sent.html = html_file
+  last_sent.path = html_file
   last_sent.anchor = nil
 end
 
 --- Reset sync state
 function M.reset()
-  last_sent.html = nil
+  last_sent.path = nil
   last_sent.anchor = nil
 end
 

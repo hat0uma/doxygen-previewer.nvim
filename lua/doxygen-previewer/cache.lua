@@ -15,16 +15,21 @@ local util = require("doxygen-previewer.util")
 --- @field filtered_tag string
 
 --- @class DoxygenPreviewerCacheEntry
+--- @field bufnr integer
 --- @field changedtick integer
 --- @field sha256 string
 --- @field extra_key string
+--- @field slot "a"|"b"
+--- @field generation integer
 
 --- @class DoxygenPreviewerCache
 --- @field project_key string
 --- @field proj_hash string
+--- @field session_tag string
 --- @field paths DoxygenPreviewerCachePaths
 --- @field active_slot "a"|"b"|nil
---- @field entries table<integer, DoxygenPreviewerCacheEntry>
+--- @field slot_generations table<"a"|"b", integer>
+--- @field active_entry? DoxygenPreviewerCacheEntry
 local Cache = {}
 Cache.__index = Cache
 
@@ -38,13 +43,15 @@ function M.project_hash(project_key)
   return util.sha256(normalized):sub(1, 16)
 end
 
---- Create a project-isolated cache manager
+--- Create a project- and session-isolated cache manager
 --- @param tempdir string
 --- @param project_key string
+--- @param session_tag? string
 --- @return DoxygenPreviewerCache
-function M.new(tempdir, project_key)
+function M.new(tempdir, project_key, session_tag)
   local proj_hash = M.project_hash(project_key)
-  local root = vim.fs.joinpath(tempdir, "doxygen-previewer", proj_hash)
+  local tag = session_tag or string.format("pid-%d", vim.fn.getpid())
+  local root = vim.fs.joinpath(tempdir, "doxygen-previewer", proj_hash, "sessions", tag)
   local base_dir = vim.fs.joinpath(root, "base")
   local overlay_a = vim.fs.joinpath(root, "overlay_a")
   local overlay_b = vim.fs.joinpath(root, "overlay_b")
@@ -52,6 +59,7 @@ function M.new(tempdir, project_key)
   local self = setmetatable({
     project_key = project_key,
     proj_hash = proj_hash,
+    session_tag = tag,
     paths = {
       root = root,
       base_dir = base_dir,
@@ -67,7 +75,8 @@ function M.new(tempdir, project_key)
       filtered_tag = vim.fs.joinpath(root, "filtered.tag"),
     },
     active_slot = nil,
-    entries = {},
+    slot_generations = { a = 0, b = 0 },
+    active_entry = nil,
   }, Cache)
 
   return self
@@ -94,6 +103,40 @@ function Cache:ensure_dirs()
     end
   end
   return true, nil
+end
+
+--- Recursively remove a directory safely
+--- @param dir string
+local function rm_rf(dir)
+  if not dir or dir == "" then
+    return
+  end
+  if vim.fs and type(vim.fs.rm) == "function" then
+    pcall(vim.fs.rm, dir, { recursive = true, force = true })
+    return
+  end
+  pcall(vim.fn.delete, dir, "rf")
+end
+
+--- Clean an overlay slot's HTML output directory before writing a new build
+--- @param slot "a"|"b"
+--- @return boolean ok
+--- @return string? err
+function Cache:clean_slot(slot)
+  local html_dir = self:html_dir(slot)
+  rm_rf(html_dir)
+  self.slot_generations[slot] = (self.slot_generations[slot] or 0) + 1
+  if self.active_entry and self.active_entry.slot == slot then
+    self.active_entry = nil
+  end
+  return util.ensure_dir(html_dir)
+end
+
+--- Clean up this session's cache directory (including shadow files)
+function Cache:cleanup_session()
+  self.active_slot = nil
+  self.active_entry = nil
+  rm_rf(self.paths.root)
 end
 
 --- Return current active slot ("a" or "b", defaulting to "a")
@@ -162,47 +205,62 @@ function Cache:shadow_path(filepath)
   return vim.fs.joinpath(self.paths.shadow_dir, hash, basename)
 end
 
---- Check whether a buffer's content & build context are unchanged since last build
+--- Check whether the currently served slot already holds an up-to-date build for this buffer.
+--- Checks changedtick first and only invokes `get_content_hash` when changedtick differs.
 --- @param bufnr integer
 --- @param changedtick integer
---- @param content_hash string
+--- @param content_hash_or_fn string | fun(): string
 --- @param extra_key? string
---- @return boolean
-function Cache:is_unchanged(bufnr, changedtick, content_hash, extra_key)
-  local entry = self.entries[bufnr]
+--- @return boolean unchanged
+--- @return string? computed_hash
+function Cache:is_unchanged(bufnr, changedtick, content_hash_or_fn, extra_key)
+  local entry = self.active_entry
   if not entry then
-    return false
+    return false, nil
+  end
+  if entry.bufnr ~= bufnr then
+    return false, nil
+  end
+  if not self.active_slot or entry.slot ~= self.active_slot then
+    return false, nil
+  end
+  if entry.generation ~= (self.slot_generations[entry.slot] or 0) then
+    return false, nil
   end
   local key = extra_key or ""
   if entry.extra_key ~= key then
-    return false
+    return false, nil
   end
   if entry.changedtick == changedtick then
-    return true
+    return true, entry.sha256
   end
-  return entry.sha256 == content_hash
+  local hash = type(content_hash_or_fn) == "function" and content_hash_or_fn() or content_hash_or_fn
+  return entry.sha256 == hash, hash
 end
 
---- Record a successful build snapshot for a buffer
+--- Record a successful build snapshot for the currently active slot
 --- @param bufnr integer
 --- @param changedtick integer
 --- @param content_hash string
 --- @param extra_key? string
-function Cache:mark_built(bufnr, changedtick, content_hash, extra_key)
-  self.entries[bufnr] = {
+--- @param slot? "a"|"b"
+function Cache:mark_built(bufnr, changedtick, content_hash, extra_key, slot)
+  local target_slot = slot or self:current_slot()
+  self.active_entry = {
+    bufnr = bufnr,
     changedtick = changedtick,
     sha256 = content_hash,
     extra_key = extra_key or "",
+    slot = target_slot,
+    generation = self.slot_generations[target_slot] or 0,
   }
 end
 
---- Invalidate cached build state for one buffer or all buffers
+--- Invalidate cached build state
 --- @param bufnr? integer
 function Cache:invalidate(bufnr)
-  if bufnr ~= nil then
-    self.entries[bufnr] = nil
-  else
-    self.entries = {}
+  if bufnr == nil or (self.active_entry and self.active_entry.bufnr == bufnr) then
+    self.active_entry = nil
   end
 end
 
