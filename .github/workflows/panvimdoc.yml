@@ -7,6 +7,12 @@ on:
     paths:
       - README.md
       - .github/workflows/panvimdoc.yml
+  # Build the vimdoc on pull requests too (read-only, nothing is committed),
+  # so changes to the README or this workflow are verified before merging.
+  pull_request:
+    paths:
+      - README.md
+      - .github/workflows/panvimdoc.yml
 
 permissions:
   contents: read
@@ -38,6 +44,7 @@ jobs:
   # pinned commit action; it just commits the generated file.
   commit:
     needs: generate
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     name: commit vimdoc
     permissions:
