@@ -16,8 +16,9 @@ function M.update(opts)
   return require("doxygen-previewer.commands").update(opts)
 end
 
-function M.stop()
-  return require("doxygen-previewer.commands").stop()
+---@param opts? { immediate_cleanup?: boolean, cleanup_timeout_ms?: integer }
+function M.stop(opts)
+  return require("doxygen-previewer.commands").stop(opts)
 end
 
 function M.log()

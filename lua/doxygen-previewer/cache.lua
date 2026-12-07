@@ -2,6 +2,12 @@ local util = require("doxygen-previewer.util")
 
 --- @class DoxygenPreviewerCachePaths
 --- @field root string
+--- @field base_a string
+--- @field base_a_html string
+--- @field base_a_tag string
+--- @field base_b string
+--- @field base_b_html string
+--- @field base_b_tag string
 --- @field base_dir string
 --- @field base_html string
 --- @field project_tag string
@@ -28,7 +34,9 @@ local util = require("doxygen-previewer.util")
 --- @field session_tag string
 --- @field paths DoxygenPreviewerCachePaths
 --- @field active_slot "a"|"b"|nil
+--- @field active_base_slot "a"|"b"|nil
 --- @field slot_generations table<"a"|"b", integer>
+--- @field base_slot_generations table<"a"|"b", integer>
 --- @field active_entry? DoxygenPreviewerCacheEntry
 local Cache = {}
 Cache.__index = Cache
@@ -52,7 +60,8 @@ function M.new(tempdir, project_key, session_tag)
   local proj_hash = M.project_hash(project_key)
   local tag = session_tag or string.format("pid-%d", vim.fn.getpid())
   local root = vim.fs.joinpath(tempdir, "doxygen-previewer", proj_hash, "sessions", tag)
-  local base_dir = vim.fs.joinpath(root, "base")
+  local base_a = vim.fs.joinpath(root, "base_a")
+  local base_b = vim.fs.joinpath(root, "base_b")
   local overlay_a = vim.fs.joinpath(root, "overlay_a")
   local overlay_b = vim.fs.joinpath(root, "overlay_b")
 
@@ -62,9 +71,15 @@ function M.new(tempdir, project_key, session_tag)
     session_tag = tag,
     paths = {
       root = root,
-      base_dir = base_dir,
-      base_html = vim.fs.joinpath(base_dir, "html"),
-      project_tag = vim.fs.joinpath(base_dir, "project.tag"),
+      base_a = base_a,
+      base_a_html = vim.fs.joinpath(base_a, "html"),
+      base_a_tag = vim.fs.joinpath(base_a, "project.tag"),
+      base_b = base_b,
+      base_b_html = vim.fs.joinpath(base_b, "html"),
+      base_b_tag = vim.fs.joinpath(base_b, "project.tag"),
+      base_dir = base_a,
+      base_html = vim.fs.joinpath(base_a, "html"),
+      project_tag = vim.fs.joinpath(base_a, "project.tag"),
       overlay_a = overlay_a,
       overlay_a_html = vim.fs.joinpath(overlay_a, "html"),
       overlay_b = overlay_b,
@@ -75,7 +90,9 @@ function M.new(tempdir, project_key, session_tag)
       filtered_tag = vim.fs.joinpath(root, "filtered.tag"),
     },
     active_slot = nil,
+    active_base_slot = nil,
     slot_generations = { a = 0, b = 0 },
+    base_slot_generations = { a = 0, b = 0 },
     active_entry = nil,
   }, Cache)
 
@@ -88,8 +105,10 @@ end
 function Cache:ensure_dirs()
   local dirs = {
     self.paths.root,
-    self.paths.base_dir,
-    self.paths.base_html,
+    self.paths.base_a,
+    self.paths.base_a_html,
+    self.paths.base_b,
+    self.paths.base_b_html,
     self.paths.overlay_a,
     self.paths.overlay_a_html,
     self.paths.overlay_b,
@@ -105,17 +124,35 @@ function Cache:ensure_dirs()
   return true, nil
 end
 
---- Recursively remove a directory safely
+--- Recursively remove a directory safely and verify removal
 --- @param dir string
+--- @return boolean ok
+--- @return string? err
 local function rm_rf(dir)
   if not dir or dir == "" then
-    return
+    return true, nil
+  end
+  if vim.uv.fs_stat(dir) == nil then
+    return true, nil
   end
   if vim.fs and type(vim.fs.rm) == "function" then
-    pcall(vim.fs.rm, dir, { recursive = true, force = true })
-    return
+    local ok, err = pcall(vim.fs.rm, dir, { recursive = true, force = true })
+    if not ok then
+      return false, tostring(err)
+    end
+  else
+    local call_ok, ret = pcall(vim.fn.delete, dir, "rf")
+    if not call_ok then
+      return false, tostring(ret)
+    end
+    if ret ~= 0 then
+      return false, "Failed to delete directory: " .. dir
+    end
   end
-  pcall(vim.fn.delete, dir, "rf")
+  if vim.uv.fs_stat(dir) ~= nil then
+    return false, "Directory still exists after removal: " .. dir
+  end
+  return true, nil
 end
 
 --- Clean an overlay slot's HTML output directory before writing a new build
@@ -124,7 +161,10 @@ end
 --- @return string? err
 function Cache:clean_slot(slot)
   local html_dir = self:html_dir(slot)
-  rm_rf(html_dir)
+  local rm_ok, rm_err = rm_rf(html_dir)
+  if not rm_ok then
+    return false, rm_err
+  end
   self.slot_generations[slot] = (self.slot_generations[slot] or 0) + 1
   if self.active_entry and self.active_entry.slot == slot then
     self.active_entry = nil
@@ -132,11 +172,33 @@ function Cache:clean_slot(slot)
   return util.ensure_dir(html_dir)
 end
 
+--- Clean a Tier 1 base slot directory before writing a new build
+--- @param slot "a"|"b"
+--- @return boolean ok
+--- @return string? err
+function Cache:clean_base_slot(slot)
+  local bdir = self:base_dir(slot)
+  local bhtml = self:base_html_dir(slot)
+  local rm_ok, rm_err = rm_rf(bdir)
+  if not rm_ok then
+    return false, rm_err
+  end
+  self.base_slot_generations[slot] = (self.base_slot_generations[slot] or 0) + 1
+  local ok1, err1 = util.ensure_dir(bdir)
+  if not ok1 then
+    return false, err1
+  end
+  return util.ensure_dir(bhtml)
+end
+
 --- Clean up this session's cache directory (including shadow files)
+--- @return boolean ok
+--- @return string? err
 function Cache:cleanup_session()
   self.active_slot = nil
+  self.active_base_slot = nil
   self.active_entry = nil
-  rm_rf(self.paths.root)
+  return rm_rf(self.paths.root)
 end
 
 --- Return current active slot ("a" or "b", defaulting to "a")
@@ -190,6 +252,73 @@ end
 function Cache:commit_slot(slot)
   self.active_slot = slot
   return self:html_dir(slot)
+end
+
+--- Return current active Tier 1 base slot ("a" or "b", defaulting to "a")
+--- @return "a"|"b"
+function Cache:current_base_slot()
+  return self.active_base_slot or "a"
+end
+
+--- Return Tier 1 base directory for a given slot
+--- @param slot "a"|"b"
+--- @return string
+function Cache:base_dir(slot)
+  return slot == "b" and self.paths.base_b or self.paths.base_a
+end
+
+--- Return Tier 1 base html directory for a given slot
+--- @param slot "a"|"b"
+--- @return string
+function Cache:base_html_dir(slot)
+  return slot == "b" and self.paths.base_b_html or self.paths.base_a_html
+end
+
+--- Return Tier 1 project.tag path for a given slot
+--- @param slot "a"|"b"
+--- @return string
+function Cache:project_tag_path(slot)
+  return slot == "b" and self.paths.base_b_tag or self.paths.base_a_tag
+end
+
+--- Return current active Tier 1 base html directory
+--- @return string
+function Cache:current_base_html_dir()
+  return self:base_html_dir(self:current_base_slot())
+end
+
+--- Return current active Tier 1 project.tag path
+--- @return string
+function Cache:current_project_tag()
+  return self:project_tag_path(self:current_base_slot())
+end
+
+--- Return the inactive Tier 1 base slot for double-buffered builds
+--- @param double_buffer? boolean If false, reuse current base slot
+--- @return "a"|"b"
+function Cache:next_base_slot(double_buffer)
+  if self.active_base_slot == nil then
+    return "a"
+  end
+  if double_buffer == false then
+    return self.active_base_slot
+  end
+  return self.active_base_slot == "a" and "b" or "a"
+end
+
+--- Commit a built Tier 1 base slot as the active base slot
+--- @param slot "a"|"b"
+--- @return string base_html_dir
+--- @return string project_tag_path
+function Cache:commit_base_slot(slot)
+  self.active_base_slot = slot
+  local bdir = self:base_dir(slot)
+  local bhtml = self:base_html_dir(slot)
+  local btag = self:project_tag_path(slot)
+  self.paths.base_dir = bdir
+  self.paths.base_html = bhtml
+  self.paths.project_tag = btag
+  return bhtml, btag
 end
 
 --- Compute a collision-free shadow file path preserving basename

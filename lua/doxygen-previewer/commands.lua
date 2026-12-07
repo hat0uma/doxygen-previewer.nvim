@@ -20,8 +20,9 @@ function M.update(opts)
 end
 
 --- Stop preview and clean up all resources
-function M.stop()
-  runner.stop()
+--- @param opts? { immediate_cleanup?: boolean, cleanup_timeout_ms?: integer }
+function M.stop(opts)
+  runner.stop(opts)
 end
 
 --- Open log file
